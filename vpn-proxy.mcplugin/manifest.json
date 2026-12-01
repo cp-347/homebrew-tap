@@ -1,0 +1,11 @@
+{
+  "id": "local.vpn-proxy",
+  "name": "Proxy VPN",
+  "description": "Proxy local qui suit le VPN Cisco : installation, réglages, état, connexion, arrêt et relance.",
+  "version": "2.0.0",
+  "apiVersion": "1.0",
+  "author": "cp-347",
+  "executable": "bin/vpn-proxy",
+  "symbol": "network.badge.shield.half.filled",
+  "surfaces": ["tab", "menu"]
+}

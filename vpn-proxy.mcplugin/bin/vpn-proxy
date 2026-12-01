@@ -1,0 +1,357 @@
+#!/usr/bin/python3
+# Mac Control plugin for vpn-proxy: Cisco VPN state and the local proxy that follows it, with their controls.
+# JSON-RPC over stdin/stdout, one message per line. Settings live in ~/.config/vpn-proxy/settings, shared with
+# vpn-proxy.sh (bundled next to this file), which installs and applies them.
+import json
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+
+PLUGIN = {'id': 'local.vpn-proxy', 'name': 'Proxy VPN', 'version': '2.0.0'}
+LABEL = 'local.vpn-proxy'
+PLIST = os.path.expanduser('~/Library/LaunchAgents/%s.plist' % LABEL)
+LOG_FILE = os.path.expanduser('~/Library/Logs/vpn-proxy.log')
+SETTINGS_FILE = os.path.expanduser('~/.config/vpn-proxy/settings')
+# The installer ships inside the package, so the plugin alone is enough to set everything up
+SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'vpn-proxy.sh')
+CISCO_VPN = os.environ.get('CISCO_VPN_BIN', '/opt/cisco/secureclient/bin/vpn')
+# Same defaults as vpn-proxy.sh. Field id -> (settings key, label, placeholder)
+DEFAULTS = {'UPSTREAM': '', 'PORT': '3128', 'NO_PROXY_LIST': 'localhost,127.0.0.1,::1,0.0.0.0,.local',
+            'TEST_URL': 'https://www.apple.com'}
+FIELDS = {
+    'upstream': ('UPSTREAM', 'Proxy d’entreprise', 'proxy.exemple.com:8080'),
+    'no_proxy': ('NO_PROXY_LIST', 'Sans proxy', '.exemple.com,.intranet'),
+    'test_url': ('TEST_URL', 'Adresse de test', 'https://www.apple.com'),
+    'port': ('PORT', 'Port local', '3128'),
+}
+
+
+def read_settings():
+    # KEY='value' lines written by vpn-proxy.sh
+    values = dict(DEFAULTS)
+    try:
+        with open(SETTINGS_FILE) as f:
+            for line in f:
+                key, _, value = line.strip().partition('=')
+                if key in values and value:
+                    values[key] = value.strip("'")
+    except OSError:
+        pass
+    return values
+
+
+def load_settings():
+    global settings, draft, PORT, UPSTREAM, TEST_URL, LOCAL_URL
+    settings = read_settings()
+    draft = dict(settings)  # what the fields show, applied by the install button
+    PORT, UPSTREAM, TEST_URL = int(settings['PORT']), settings['UPSTREAM'], settings['TEST_URL']
+    LOCAL_URL = 'http://127.0.0.1:%d' % PORT
+
+
+load_settings()
+TRACE_FILE = os.path.join(os.path.dirname(LOG_FILE), 'vpn-proxy-plugin.log')
+DOMAIN = 'gui/%d' % os.getuid()
+REFRESH_EVERY = 5.0
+RECENT_ERRORS = 5
+
+PENDING_TIMEOUT = {'vpn': 120.0, 'proxy': 10.0}  # the VPN waits for the SSO login, the proxy for launchd
+
+out_lock = threading.Lock()
+state_lock = threading.Lock()
+last_action = 'aucune'
+installing = False
+pending = {}  # switch id -> (wanted position, message, deadline) while its action runs
+
+
+def start_pending(switch, wanted, message):
+    with state_lock:
+        pending[switch] = (wanted, message, time.monotonic() + PENDING_TIMEOUT[switch])
+
+
+def pending_for(switch, actual):
+    # The switch stays busy until the real state reaches the wanted position, or the wait gives up.
+    with state_lock:
+        entry = pending.get(switch)
+        if entry and (actual == entry[0] or time.monotonic() > entry[2]):
+            del pending[switch]
+            entry = None
+    return entry
+
+
+def send(message):
+    with out_lock:
+        sys.stdout.write(json.dumps(message, ensure_ascii=False) + '\n')
+        sys.stdout.flush()
+
+
+def notify(method, params):
+    send({'jsonrpc': '2.0', 'method': method, 'params': params})
+
+
+def set_last_action(text):
+    global last_action
+    with state_lock:
+        last_action = '%s — %s' % (time.strftime('%H:%M:%S'), text)
+
+
+def run(*args, timeout=60, trace=False):
+    try:
+        done = subprocess.run(list(args), capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as err:
+        return False, str(err)
+    output = (done.stdout + done.stderr).strip().splitlines()
+    if trace:  # the VPN commands drive Cisco's window: keep their whole output, the panel only shows one line
+        with open(TRACE_FILE, 'a') as f:
+            f.write('%s %s -> %d\n%s\n' % (time.strftime('%Y-%m-%d %H:%M:%S'), ' '.join(args[1:]), done.returncode,
+                                           '\n'.join(output)))
+    return done.returncode == 0, output[-1] if output else ''
+
+
+def agent_loaded():
+    return run('launchctl', 'print', '%s/%s' % (DOMAIN, LABEL), timeout=5)[0]
+
+
+def port_open():
+    try:
+        socket.create_connection(('127.0.0.1', PORT), timeout=1).close()
+        return True
+    except OSError:
+        return False
+
+
+def vpn_connected():
+    # Cisco's own state, not the proxy's last route: the proxy only notices on its next connection.
+    try:
+        state = subprocess.run([CISCO_VPN, 'state'], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return 'state: Connecté' in state or 'state: Connected' in state
+
+
+def read_log():
+    # Last route the proxy itself reported, and the latest failures.
+    try:
+        with open(LOG_FILE, 'rb') as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 65536))
+            lines = f.read().decode('utf-8', 'replace').splitlines()
+    except OSError:
+        return None, []
+    route = next((l.split('route -> ', 1)[1] for l in reversed(lines) if 'route -> ' in l), None)
+    errors = [l for l in lines if 'failed' in l or 'Error' in l][-RECENT_ERRORS:]
+    return route, errors
+
+
+def run_test():
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({'https': 'http://127.0.0.1:%d' % PORT}))
+    try:
+        opener.open(TEST_URL, timeout=10)
+        set_last_action('test OK')
+    except urllib.error.HTTPError as err:
+        set_last_action('test OK (HTTP %d)' % err.code)  # any HTTP status means the site was reached
+    except OSError as err:
+        set_last_action('test en échec : %s' % getattr(err, 'reason', err))
+
+
+def install_button(installed):
+    return {'type': 'button', 'id': 'install', 'label': 'Appliquer' if installed else 'Installer',
+            'symbol': 'checkmark.circle' if installed else 'arrow.down.circle',
+            'disabled': installing or not draft['UPSTREAM'] or (installed and draft == settings)}
+
+
+def settings_section(installed, action):
+    fields = [{'type': 'textField', 'id': node, 'label': label, 'value': draft[key], 'placeholder': placeholder}
+              for node, (key, label, placeholder) in FIELDS.items()]
+    return {'type': 'section', 'title': 'Réglages', 'footer': 'Dernière action : %s' % action,
+            'children': fields + [install_button(installed)]}
+
+
+def render_install():
+    notify('status/set', {'symbol': 'arrow.down.circle', 'tint': 'warning', 'label': 'Proxy à installer',
+                          'priority': 'high'})
+    with state_lock:
+        action = last_action
+    notify('surface/render', {'surface': 'menu', 'root': {'type': 'stack', 'children': [
+        {'type': 'status', 'symbol': 'arrow.down.circle', 'tint': 'warning',
+         'text': 'Proxy local pas encore installé : voir l’onglet.'}]}})
+    notify('surface/render', {'surface': 'tab', 'root': {'type': 'stack', 'children': [
+        {'type': 'section', 'title': 'Installation', 'children': [
+            {'type': 'text', 'text': 'Un proxy local qui suit le VPN : il passe par le proxy d’entreprise quand '
+             'celui-ci répond, en direct sinon. Installe un service de session (LaunchAgent) et les variables '
+             'HTTP(S)_PROXY dans ~/.zshrc. Aucun mot de passe administrateur.'}]},
+        settings_section(False, action),
+    ]}})
+
+
+def render():
+    if not os.path.exists(PLIST):
+        render_install()
+        return
+    loaded, listening, vpn = agent_loaded(), port_open(), vpn_connected()
+    route, errors = read_log()
+    if not loaded:
+        status = ('xmark.octagon', 'critical', 'Proxy arrêté')
+    elif not listening:
+        status = ('exclamationmark.triangle', 'warning', 'Proxy muet sur %d' % PORT)
+    elif vpn:
+        status = ('lock.shield', 'accent', 'VPN connecté')
+    else:
+        status = ('shield', 'neutral', 'VPN déconnecté')
+    notify('status/set', {'symbol': status[0], 'tint': status[1], 'label': status[2],
+                          'priority': 'normal' if loaded and listening else 'high'})
+    with state_lock:
+        action = last_action
+
+    # Switches rather than buttons: one control per thing, its position is the state. While an action runs, the
+    # switch shows the wanted position, greyed out, and the status line says what is happening.
+    vpn_busy, proxy_busy = pending_for('vpn', bool(vpn)), pending_for('proxy', loaded)
+    vpn_toggle = {'type': 'toggle', 'id': 'vpn', 'label': 'VPN Cisco',
+                  'value': vpn_busy[0] if vpn_busy else bool(vpn), 'disabled': vpn is None or bool(vpn_busy),
+                  'help': 'La connexion ouvre la fenêtre Cisco pour l’authentification.'}
+    proxy_toggle = {'type': 'toggle', 'id': 'proxy', 'label': 'Proxy local',
+                    'value': proxy_busy[0] if proxy_busy else loaded, 'disabled': bool(proxy_busy)}
+    busy = vpn_busy or proxy_busy
+    if busy:
+        proxy_line = busy[1]
+    elif not loaded:
+        proxy_line = 'Arrêté : les outils en ligne de commande n’ont plus de réseau.'
+    elif not listening:
+        proxy_line = 'Chargé mais muet sur le port %d.' % PORT
+    elif vpn or (vpn is None and route and route.startswith('upstream')):
+        # Cisco's state rather than the logged route: the proxy only switches on its next connection.
+        proxy_line = 'Passe par le VPN.'
+    else:
+        proxy_line = 'En direct sur Internet.'
+    route_status = {'type': 'status', 'symbol': 'hourglass' if busy else status[0],
+                    'tint': 'neutral' if busy else status[1], 'text': proxy_line}
+
+    # The menu panel already titles the plugin and is 320 pt wide: the two switches and where the proxy goes.
+    notify('surface/render', {'surface': 'menu', 'root': {'type': 'stack', 'children': [
+        vpn_toggle, proxy_toggle, route_status]}})
+
+    errors_rows = [{'id': str(i), 'title': e[20:].replace('direct connect failed: ', ''), 'subtitle': e[11:19]}
+                   for i, e in enumerate(errors)]
+    notify('surface/render', {'surface': 'tab', 'root': {'type': 'stack', 'children': [
+        {'type': 'section', 'title': 'Connexion', 'children': [
+            vpn_toggle,
+            proxy_toggle,
+            route_status,
+        ]},
+        # The one address to give a tool: it then follows the VPN by itself, direct or through the corporate proxy
+        {'type': 'section', 'title': 'Adresse à donner aux outils',
+         'footer': 'Bascule seul entre la sortie directe et %s selon le VPN.' % UPSTREAM, 'children': [
+            {'type': 'stack', 'axis': 'horizontal', 'children': [
+                {'type': 'text', 'style': 'monospace', 'text': LOCAL_URL},
+                {'type': 'button', 'id': 'copy', 'label': 'Copier', 'symbol': 'doc.on.doc'}]},
+        ]},
+        {'type': 'section', 'title': 'Diagnostic', 'children': [
+            {'type': 'stack', 'axis': 'horizontal', 'children': [
+                {'type': 'button', 'id': 'test', 'label': 'Tester', 'symbol': 'network', 'disabled': not loaded},
+                {'type': 'button', 'id': 'restart', 'label': 'Redémarrer', 'symbol': 'arrow.clockwise',
+                 'disabled': not loaded},
+                {'type': 'button', 'id': 'log', 'label': 'Journal', 'symbol': 'doc.text'}]},
+        ]},
+        {'type': 'section', 'title': 'Erreurs récentes', 'children': [
+            {'type': 'list', 'id': 'errors', 'empty': 'Aucune.', 'rows': errors_rows}]},
+        settings_section(True, action),
+    ]}})
+
+
+def mark_busy(node, value):
+    # A switch sends its new position: map it onto an action and show it busy. Called before the event is
+    # answered: Mac Control drops its own optimistic position on the answer, so the busy tree must be there first
+    # or the switch flips back for an instant.
+    if node == 'proxy':
+        start_pending('proxy', bool(value), 'Démarrage du proxy…' if value else 'Arrêt du proxy…')
+        node = 'start' if value else 'stop'
+    elif node == 'vpn':
+        start_pending('vpn', bool(value), 'Connexion au VPN… (valide la fenêtre Cisco)' if value
+                      else 'Déconnexion du VPN…')
+        node = 'vpn_on' if value else 'vpn_off'
+    elif node in FIELDS:  # a field only edits the draft; the install button applies it
+        draft[FIELDS[node][0]] = str(value or '').strip()
+        node = None
+    else:
+        return node
+    render()
+    return node
+
+
+def on_event(node):
+    # bootout rather than kill: the agent is KeepAlive, launchd would bring a killed proxy straight back.
+    global installing
+    if node == 'install':
+        installing = True
+        render()
+        env = dict(os.environ, **{'VPN_PROXY_' + key.replace('_LIST', ''): value for key, value in draft.items()})
+        try:
+            done = subprocess.run([SCRIPT, 'install'], capture_output=True, text=True, env=env,
+                                  stdin=subprocess.DEVNULL, timeout=300)
+            lines = (done.stdout + done.stderr).strip().splitlines()
+            set_last_action('appliqué — ouvrir un nouveau terminal' if done.returncode == 0
+                            else 'échec : %s' % (lines[-1] if lines else done.returncode))
+            if done.returncode == 0:
+                load_settings()  # on failure the fields keep what was typed
+        except subprocess.TimeoutExpired:
+            set_last_action('échec : installation trop longue')
+        installing = False
+    elif node == 'stop':
+        run('launchctl', 'bootout', '%s/%s' % (DOMAIN, LABEL))
+        set_last_action('proxy arrêté')
+    elif node == 'start':
+        run('launchctl', 'bootstrap', DOMAIN, PLIST)
+        set_last_action('proxy démarré')
+    elif node == 'restart':
+        run('launchctl', 'kickstart', '-k', '%s/%s' % (DOMAIN, LABEL))
+        set_last_action('proxy redémarré')
+    elif node in ('vpn_on', 'vpn_off'):
+        ok, message = run(SCRIPT, 'vpn', 'on' if node == 'vpn_on' else 'off', trace=True)
+        set_last_action(message or ('VPN : commande envoyée' if ok else 'VPN : échec'))
+        if not ok:  # nothing is coming: give the switch back instead of waiting for the timeout
+            with state_lock:
+                pending.pop('vpn', None)
+    elif node == 'test':
+        run_test()
+    elif node == 'copy':
+        subprocess.run(['pbcopy'], input=LOCAL_URL, text=True)
+        set_last_action('%s copié' % LOCAL_URL)
+    elif node == 'log':
+        run('open', '-a', 'Console', LOG_FILE)
+    if node in ('stop', 'start', 'restart', 'vpn_on', 'vpn_off'):
+        time.sleep(1)
+    render()
+
+
+def refresh_forever():
+    while True:
+        time.sleep(REFRESH_EVERY)
+        render()
+
+
+def main():
+    for line in sys.stdin:
+        try:
+            message = json.loads(line)
+        except ValueError:
+            continue
+        method, msg_id, params = message.get('method'), message.get('id'), message.get('params') or {}
+        action = mark_busy(params.get('node'), params.get('value')) if method == 'ui/event' else None
+        if msg_id is not None:
+            result = {'apiVersion': '1.0', 'plugin': PLUGIN} if method == 'initialize' else {}
+            send({'jsonrpc': '2.0', 'id': msg_id, 'result': result})
+        if method == 'initialized':
+            render()
+            threading.Thread(target=refresh_forever, daemon=True).start()
+        elif method == 'ui/event':
+            threading.Thread(target=on_event, args=(action,), daemon=True).start()
+        elif method == 'shutdown':
+            return
+
+
+if __name__ == '__main__':
+    main()
