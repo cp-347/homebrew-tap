@@ -4,7 +4,7 @@ cask "mac-control-plugin-vpn-proxy" do
 
   url "https://github.com/cp-347/homebrew-tap/releases/download/vpn-proxy-#{version}/vpn-proxy-#{version}.zip"
   name "Proxy VPN"
-  desc "Proxy local qui suit le VPN Cisco, à installer et régler depuis Mac Control"
+  desc "Proxy local qui suit le VPN Cisco, installé et réglé depuis son onglet"
   homepage "https://github.com/cp-347/homebrew-tap"
 
   artifact "vpn-proxy.mcplugin",

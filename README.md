@@ -14,8 +14,11 @@ Prérequis : [Mac Control](https://github.com/LaButteRonde/homebrew-mac-control)
 d'Apple (`xcode-select --install`, pour `python3`).
 
 ```sh
-brew install --cask cp-347/tap/mac-control-plugin-vpn-proxy
+brew tap cp-347/tap && brew trust cp-347/tap
+brew install --cask mac-control-plugin-vpn-proxy
 ```
+
+Homebrew refuse les taps tiers tant qu'ils ne sont pas approuvés : c'est le rôle de `brew trust`.
 
 Puis dans Mac Control :
 
