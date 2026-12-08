@@ -1,6 +1,6 @@
 cask "mac-control-plugin-vpn-proxy" do
-  version "2.0.0"
-  sha256 "daca3924d895d6da86c9e398ab0c427b9c1a1fc12d4e011f40bef6845f76825a"
+  version "2.0.4"
+  sha256 "b6e183735d9d46b43ffa30d9784f855f3dc4231688378a04ababd5728b0bc0f8"
 
   url "https://github.com/cp-347/homebrew-tap/releases/download/vpn-proxy-#{version}/vpn-proxy-#{version}.zip"
   name "Proxy VPN"

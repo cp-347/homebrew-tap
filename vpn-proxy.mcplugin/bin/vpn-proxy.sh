@@ -15,6 +15,7 @@
 #   ./vpn-proxy.sh status      is it running, which route is used right now
 #   ./vpn-proxy.sh test        call the test URL through the local proxy
 #   ./vpn-proxy.sh uninstall   stop, remove the LaunchAgent and the ~/.zshrc block
+#   ./vpn-proxy.sh on | off    start | stop the proxy and add | remove the ~/.zshrc block
 #   ./vpn-proxy.sh vpn on      connect Cisco Secure Client through its window (SSO stays interactive)
 #   ./vpn-proxy.sh vpn off     disconnect it (CLI)
 #   ./vpn-proxy.sh vpn status  Cisco state (also: vpn stats, vpn hosts)
@@ -65,7 +66,9 @@ write_python() {
   cat > "$PY_FILE" << 'PYEOF'
 # Local HTTP proxy: forwards through the corporate proxy when reachable, goes direct otherwise.
 import os
+import resource
 import selectors
+import shutil
 import socket
 import socketserver
 import threading
@@ -84,15 +87,43 @@ LOG_SAME_FAILURE_EVERY = 60.0
 MAX_HEADER = 65536
 BUFSIZE = 65536
 BAD_GATEWAY = b'HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'
+LOG_FILE = os.environ.get('VPN_PROXY_LOG')
+LOG_ROTATE_EVERY = 7 * 86400
+LOG_CHECK_EVERY = 3600.0
 
 state_lock = threading.Lock()
+log_lock = threading.Lock()
+next_log_check = 0.0
 upstream_down_until = 0.0
 current_route = None
 last_failure_log = {}
+tunnels = {}  # remote socket -> route it was opened on
+
+
+def rotate_log_weekly():
+    # launchd holds the log open in append mode: copy it to .1, then empty it in place. The previous week
+    # stays readable in .1, and the log never holds more than a week. The .1 date marks the last rotation.
+    global next_log_check
+    now = time.monotonic()
+    if not LOG_FILE or now < next_log_check:
+        return
+    next_log_check = now + LOG_CHECK_EVERY
+    try:
+        last = os.stat(LOG_FILE + '.1').st_mtime if os.path.exists(LOG_FILE + '.1') else os.stat(LOG_FILE).st_birthtime
+        if time.time() - last < LOG_ROTATE_EVERY:
+            return
+        shutil.copyfile(LOG_FILE, LOG_FILE + '.1')
+        os.truncate(LOG_FILE, 0)
+    except OSError:
+        return
+    if current_route:  # the plugin reads the route from the log: keep it there
+        print(time.strftime('%Y-%m-%d %H:%M:%S'), 'route -> ' + current_route, flush=True)
 
 
 def log(msg):
-    print(time.strftime('%Y-%m-%d %H:%M:%S'), msg, flush=True)
+    with log_lock:
+        rotate_log_weekly()
+        print(time.strftime('%Y-%m-%d %H:%M:%S'), msg, flush=True)
 
 
 def set_route(route):
@@ -101,7 +132,15 @@ def set_route(route):
         if route == current_route:
             return
         current_route = route
+        stale = [s for s, r in tunnels.items() if r != route]
     log('route -> ' + route)
+    # A VPN switch silently kills the tunnels of the old route: the client would wait minutes for an answer.
+    # Cutting them gives it an immediate end of stream, and it reconnects through the new route.
+    for s in stale:
+        try:
+            s.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
 
 
 def log_failure(target, err):
@@ -126,7 +165,8 @@ def open_upstream(force=False):
     except OSError:
         with state_lock:
             upstream_down_until = time.monotonic() + RETRY_UPSTREAM_AFTER
-        set_route('direct')
+        # No set_route('direct') here: a slow corporate proxy is not a VPN switch. The route only becomes
+        # direct once a direct connection succeeds, otherwise healthy upstream tunnels would be cut.
         return None
     sock.settimeout(None)
     set_route('upstream %s:%d' % (UP_HOST, UP_PORT))
@@ -149,9 +189,11 @@ def send_quietly(sock, data):
         pass
 
 
-def pipe(a, b):
+def pipe(a, b, route):
     # selectors (kqueue) rather than select(): select() fails on descriptors above 1024.
     peer = {a: b, b: a}
+    with state_lock:
+        tunnels[b] = route
     with selectors.DefaultSelector() as sel:
         sel.register(a, selectors.EVENT_READ)
         sel.register(b, selectors.EVENT_READ)
@@ -168,6 +210,8 @@ def pipe(a, b):
         except OSError:
             return
         finally:
+            with state_lock:
+                tunnels.pop(b, None)
             close_quietly(a, b)
 
 
@@ -222,7 +266,7 @@ def forward_upstream(upstream, buf, client):
         send_quietly(client, BAD_GATEWAY)
         close_quietly(client)
         return
-    pipe(client, upstream)
+    pipe(client, upstream, 'upstream %s:%d' % (UP_HOST, UP_PORT))
 
 
 class Handler(socketserver.BaseRequestHandler):
@@ -258,7 +302,8 @@ class Handler(socketserver.BaseRequestHandler):
             send_quietly(client, BAD_GATEWAY)
             close_quietly(client)
             return
-        pipe(client, remote)
+        set_route('direct')
+        pipe(client, remote, 'direct')
 
 
 class Server(socketserver.ThreadingTCPServer):
@@ -267,6 +312,9 @@ class Server(socketserver.ThreadingTCPServer):
 
 
 if __name__ == '__main__':
+    # launchd starts agents with 256 open files: two sockets per connection run out under load (Errno 24).
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (max(soft, min(hard, 8192)), hard))
     log('listening on 127.0.0.1:%d, upstream %s:%d' % (LISTEN_PORT, UP_HOST, UP_PORT))
     Server(('127.0.0.1', LISTEN_PORT), Handler).serve_forever()
 PYEOF
@@ -286,6 +334,7 @@ write_plist() {
   <dict>
     <key>VPN_PROXY_UPSTREAM</key><string>$UPSTREAM</string>
     <key>VPN_PROXY_PORT</key><string>$PORT</string>
+    <key>VPN_PROXY_LOG</key><string>$LOG_FILE</string>
   </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
@@ -415,6 +464,17 @@ cmd_install() {
   echo 'Next: open a new terminal (or `source ~/.zshrc`) and restart CLI tools already running (claude, IDE…).'
 }
 
+# The plugin switch: the ~/.zshrc block follows the proxy, so new shells never point at a stopped port
+cmd_on() {
+  launchctl bootstrap "gui/$(id -u)" "$PLIST" 2> /dev/null || true
+  add_rc_block
+}
+
+cmd_off() {
+  stop_agent
+  remove_rc_block
+}
+
 cmd_uninstall() {
   stop_agent
   rm -f "$PLIST"
@@ -534,6 +594,8 @@ usage() {
 case "${1:-}" in
   install) cmd_install ;;
   uninstall) cmd_uninstall ;;
+  on) cmd_on ;;
+  off) cmd_off ;;
   status) cmd_status ;;
   test) cmd_test ;;
   vpn) cmd_vpn "${2:-status}" ;;
